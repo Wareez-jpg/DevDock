@@ -14,6 +14,8 @@ class Project:
     id: int
     path: Path
     added_at: str
+    command: str = ""
+    port: int | None = None
 
 
 class ProjectStore:
@@ -29,6 +31,11 @@ class ProjectStore:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self._connection() as connection:
             connection.execute("CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, added_at TEXT NOT NULL)")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(projects)")}
+            if "command" not in columns:
+                connection.execute("ALTER TABLE projects ADD COLUMN command TEXT NOT NULL DEFAULT ''")
+            if "port" not in columns:
+                connection.execute("ALTER TABLE projects ADD COLUMN port INTEGER")
 
     def add(self, path: Path) -> Project:
         """Register an existing folder and return its persistent record.
@@ -46,17 +53,23 @@ class ProjectStore:
                 (str(project_path), added_at),
             )
             row = connection.execute(
-                "SELECT id, path, added_at FROM projects WHERE path = ?", (str(project_path),)
+                "SELECT id, path, added_at, command, port FROM projects WHERE path = ?", (str(project_path),)
             ).fetchone()
         assert row is not None
-        return Project(id=int(row[0]), path=Path(row[1]), added_at=str(row[2]))
+        return Project(id=int(row[0]), path=Path(row[1]), added_at=str(row[2]), command=row[3], port=row[4])
 
     def list(self) -> list[Project]:
         with self._connection() as connection:
             rows = connection.execute(
-                "SELECT id, path, added_at FROM projects ORDER BY added_at DESC, id DESC"
+                "SELECT id, path, added_at, command, port FROM projects ORDER BY added_at DESC, id DESC"
             ).fetchall()
-        return [Project(id=int(row[0]), path=Path(row[1]), added_at=str(row[2])) for row in rows]
+        return [Project(id=int(row[0]), path=Path(row[1]), added_at=str(row[2]), command=row[3], port=row[4]) for row in rows]
+
+    def configure(self, project_id: int, command: str, port: int | None) -> None:
+        if port is not None and not 1 <= port <= 65535:
+            raise ValueError("Port must be between 1 and 65535.")
+        with self._connection() as connection:
+            connection.execute("UPDATE projects SET command = ?, port = ? WHERE id = ?", (command.strip(), port, project_id))
 
     def remove(self, project_id: int) -> None:
         with self._connection() as connection:
