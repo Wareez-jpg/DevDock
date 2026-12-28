@@ -86,3 +86,18 @@ class ServerTests(unittest.TestCase):
         self.assertIsNone(self.manager.start(self.store.list()[0]))
         self.wait_until(lambda: self.manager.state(self.project.id) == "Error")
         self.assertTrue(any(error for text, error in self.output))
+
+    def test_independent_profiles_can_run_and_stop_separately(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows job supervision")
+        from devdock.data.projects import Project
+        self.store.save_profile(self.project.id, "Backend", f'"{sys.executable}" -u -c "import time; print(123, flush=True); time.sleep(60)"', None)
+        self.store.save_profile(self.project.id, "Frontend", f'"{sys.executable}" -u -c "import time; print(456, flush=True); time.sleep(60)"', None)
+        profiles = self.store.profiles(self.project.id)[1:]
+        for profile in profiles:
+            launch = Project(id=profile.id, path=self.root, added_at=self.project.added_at, command=profile.command)
+            self.assertIsNone(self.manager.start(launch))
+        self.wait_until(lambda: all(self.manager.state(profile.id) == "Running" for profile in profiles) and len([x for x in self.output if x[0].strip() in ("123", "456")]) >= 2)
+        self.manager.stop(profiles[0].id)
+        self.wait_until(lambda: profiles[0].id not in self.manager.processes)
+        self.assertIn(profiles[1].id, self.manager.processes)

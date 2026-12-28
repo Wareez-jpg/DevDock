@@ -8,16 +8,19 @@ import shutil
 from PySide6.QtCore import QTimer, Qt, QUrl, QProcess
 from PySide6.QtGui import QColor, QDesktopServices, QTextCharFormat, QTextCursor
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkRequest
-from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
                                QMainWindow, QMessageBox, QPushButton, QStackedWidget, QInputDialog,
                                QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QHeaderView, QTextEdit)
 
-from devdock.data.projects import ProjectStore
+from devdock.data.projects import Project, ProjectStore
 from devdock.git.status import GitStatus, status_for
 from devdock.network.listeners import list_listeners
 from devdock.system.resources import read_resources
 from devdock.system.servers import ServerManager
+from devdock.system.tasks import TaskManager
 from devdock.ui.styles import DARK_STYLE
+from devdock.ui.profile_dialog import ProfileDialog
+from devdock.ui.task_workspace import TaskWorkspace
 
 
 class MetricCard(QFrame):
@@ -41,6 +44,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.store = store
         self.servers = ServerManager(self)
+        self.tasks = TaskManager(self)
         self.servers.output.connect(self._append_output)
         self.servers.changed.connect(self._server_changed)
         self.network = QNetworkAccessManager(self)
@@ -70,6 +74,8 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._ports_page())
         self.pages.addWidget(self._projects_page())
         self.pages.addWidget(self._terminal_page())
+        self.task_workspace = TaskWorkspace(self.store, self.tasks, self)
+        self.pages.addWidget(self.task_workspace)
         layout.addWidget(self.pages, 1)
         self.setCentralWidget(root)
         self.statusBar().showMessage("Local-only monitoring · refreshes every 2 seconds")
@@ -95,8 +101,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.projects_button)
         self.terminal_button = self._nav_button("⌘  Output", 3)
         layout.addWidget(self.terminal_button)
+        self.tasks_button = self._nav_button("⌨  Terminal & tasks", 4)
+        layout.addWidget(self.tasks_button)
         layout.addStretch()
-        safety = QLabel("STAGE 3\nLocal server management")
+        safety = QLabel("STAGE 5\nLocal project workspaces")
         safety.setObjectName("eyebrow")
         layout.addWidget(safety)
         self.dashboard_button.setChecked(True)
@@ -114,8 +122,11 @@ class MainWindow(QMainWindow):
         self.ports_button.setChecked(page == 1)
         self.projects_button.setChecked(page == 2)
         self.terminal_button.setChecked(page == 3)
+        self.tasks_button.setChecked(page == 4)
         if page == 2:
             self._refresh_projects()
+        if page == 4:
+            self.task_workspace.refresh_projects()
 
     def _content_header(self, title: str, description: str) -> QVBoxLayout:
         header = QVBoxLayout()
@@ -195,8 +206,21 @@ class MainWindow(QMainWindow):
         header_row.addWidget(add_button, alignment=Qt.AlignTop)
         header_row.addWidget(remove_button, alignment=Qt.AlignTop)
         layout.addLayout(header_row)
-        self.project_table = QTableWidget(0, 6)
-        self.project_table.setHorizontalHeaderLabels(["Project", "Path", "Git branch", "Changes", "Port", "Server"])
+        filters = QHBoxLayout()
+        self.project_search = QLineEdit()
+        self.project_search.setPlaceholderText("Search projects, paths or groups")
+        self.project_search.textChanged.connect(self._refresh_projects)
+        self.project_filter = QComboBox()
+        self.project_filter.addItems(["All projects", "Favourites", "Recently opened"])
+        self.project_filter.currentIndexChanged.connect(self._refresh_projects)
+        self.group_filter = QComboBox()
+        self.group_filter.currentIndexChanged.connect(self._refresh_projects)
+        filters.addWidget(self.project_search)
+        filters.addWidget(self.project_filter)
+        filters.addWidget(self.group_filter)
+        layout.addLayout(filters)
+        self.project_table = QTableWidget(0, 7)
+        self.project_table.setHorizontalHeaderLabels(["Project", "Path", "Git branch", "Changes", "Group", "Favourite", "Servers"])
         self.project_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.project_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.project_table.setSelectionMode(QTableWidget.SingleSelection)
@@ -207,9 +231,21 @@ class MainWindow(QMainWindow):
         self.project_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.project_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeToContents)
         self.project_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeToContents)
+        self.project_table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeToContents)
+        self.project_table.itemSelectionChanged.connect(self._project_selection_changed)
         layout.addWidget(self.project_table, 1)
+        profiles_row = QHBoxLayout()
+        profiles_row.addWidget(QLabel("Launch profile"))
+        self.profile_selector = QComboBox()
+        profiles_row.addWidget(self.profile_selector, 1)
+        for label, callback in (("Add profile", self._add_profile), ("Edit profile", self._edit_profile), ("Remove profile", self._remove_profile), ("Project settings", self._edit_project)):
+            button = QPushButton(label)
+            button.setObjectName("iconButton")
+            button.clicked.connect(callback)
+            profiles_row.addWidget(button)
+        layout.addLayout(profiles_row)
         actions = QHBoxLayout()
-        for label, callback in (("Configure", self._configure_project), ("Start", self._start_project),
+        for label, callback in (("Start", self._start_project),
                                 ("Stop", self._stop_project), ("Restart", self._restart_project),
                                 ("Open in Browser", self._open_browser), ("Open in VS Code", self._open_editor)):
             button = QPushButton(label)
@@ -217,7 +253,7 @@ class MainWindow(QMainWindow):
             button.clicked.connect(callback)
             actions.addWidget(button)
         layout.addLayout(actions)
-        info = QLabel("Select a project to configure and manage its development server.")
+        info = QLabel("Select a project and profile to configure or manage a development server.")
         info.setObjectName("muted")
         layout.addWidget(info)
         return page
@@ -240,20 +276,24 @@ class MainWindow(QMainWindow):
     def _append_output(self, project_id: int, text: str, error: bool) -> None:
         if not text:
             return
+        label = next((f"{project.name or project.path.name} / {profile.name}" for project in self.store.list() for profile in self.store.profiles(project.id) if profile.id == project_id), f"profile {project_id}")
         cursor = self.output_view.textCursor()
         cursor.movePosition(QTextCursor.End)
         fmt = QTextCharFormat()
         fmt.setForeground(QColor("#f87171" if error else "#e5e7eb"))
         for line in text.splitlines():
-            cursor.insertText(f"[{datetime.now():%H:%M:%S}] [project {project_id}] {line}\n", fmt)
+            cursor.insertText(f"[{datetime.now():%H:%M:%S}] [{label}] {line}\n", fmt)
         self.output_view.setTextCursor(cursor)
 
     def _server_changed(self, project_id: int) -> None:
         if hasattr(self, "project_table"):
             for row in range(self.project_table.rowCount()):
                 item = self.project_table.item(row, 0)
-                if item and item.data(Qt.UserRole) == project_id:
-                    self.project_table.setItem(row, 5, QTableWidgetItem(self.servers.state(project_id)))
+                if item:
+                    profiles = self.store.profiles(item.data(Qt.UserRole))
+                    if any(profile.id == project_id for profile in profiles):
+                        states = ", ".join(f"{p.name}: {self.servers.state(p.id)}" for p in profiles)
+                        self.project_table.setItem(row, 6, QTableWidgetItem(states or "No profiles"))
 
     def _selected_project(self):
         row = self.project_table.currentRow()
@@ -263,38 +303,118 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Select a project", "Select a project first.")
         return None
 
-    def _configure_project(self) -> None:
+    def _project_selection_changed(self) -> None:
+        if not hasattr(self, "profile_selector"):
+            return
+        current = self.profile_selector.currentData()
+        self.profile_selector.clear()
+        row = self.project_table.currentRow()
+        item = self.project_table.item(row, 0) if row >= 0 else None
+        if item:
+            for profile in self.store.profiles(item.data(Qt.UserRole)):
+                self.profile_selector.addItem(f"{profile.name} · {profile.port or 'port unknown'}", profile.id)
+            index = self.profile_selector.findData(current)
+            if index >= 0:
+                self.profile_selector.setCurrentIndex(index)
+
+    def _selected_profile(self, project):
+        profile_id = self.profile_selector.currentData()
+        profile = next((p for p in self.store.profiles(project.id) if p.id == profile_id), None)
+        if profile is None:
+            QMessageBox.information(self, "Select a profile", "Add or select a launch profile first.")
+        return profile
+
+    def _profile_project(self, project, profile):
+        return Project(id=profile.id, path=project.path / profile.working_dir, added_at=project.added_at, command=profile.command, port=profile.port)
+
+    def _edit_project(self):
         project = self._selected_project()
         if not project:
             return
-        command, ok = QInputDialog.getText(self, "Development command", "Command (runs in the project folder):", text=project.command)
-        if not ok:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Project settings")
+        layout = QFormLayout(dialog)
+        name = QLineEdit(project.name or project.path.name)
+        group = QLineEdit(project.group)
+        favorite = QCheckBox("Favourite")
+        favorite.setChecked(project.favorite)
+        layout.addRow("Display name", name)
+        layout.addRow("Group", group)
+        layout.addRow(favorite)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if dialog.exec() == QDialog.Accepted:
+            self.store.update_project(project.id, name.text(), group.text(), favorite.isChecked())
+            self._refresh_projects()
+
+    def _add_profile(self):
+        self._profile_dialog(False)
+
+    def _edit_profile(self):
+        self._profile_dialog(True)
+
+    def _profile_dialog(self, edit):
+        project = self._selected_project()
+        if not project:
             return
-        port, ok = QInputDialog.getInt(self, "Local port", "Expected TCP port (0 means unspecified):", project.port or 0, 0, 65535)
-        if ok:
-            self.store.configure(project.id, command, port or None)
+        profile = self._selected_profile(project) if edit else None
+        if edit and not profile:
+            return
+        if profile and profile.id in self.servers.processes:
+            QMessageBox.warning(self, "Profile running", "Stop this profile before editing it.")
+            return
+        dialog = ProfileDialog(project, profile, self)
+        while dialog.exec() == QDialog.Accepted:
+            try:
+                profile_id = self.store.save_profile(project.id, *dialog.values(), profile_id=profile.id if profile else None)
+            except (ValueError, OSError) as error:
+                QMessageBox.warning(self, "Cannot save profile", str(error))
+                continue
+            self._refresh_projects()
+            self.profile_selector.setCurrentIndex(self.profile_selector.findData(profile_id))
+            break
+
+    def _remove_profile(self):
+        project = self._selected_project()
+        profile = self._selected_profile(project) if project else None
+        if not profile:
+            return
+        if profile.id in self.servers.processes:
+            QMessageBox.warning(self, "Profile running", "Stop this profile before removing it.")
+            return
+        if QMessageBox.question(self, "Remove profile", f"Remove profile {profile.name} from DevDock?") == QMessageBox.Yes:
+            self.store.remove_profile(project.id, profile.id)
             self._refresh_projects()
 
     def _start_project(self) -> None:
         project = self._selected_project()
         if project:
-            error = self.servers.start(project)
+            profile = self._selected_profile(project)
+            if not profile:
+                return
+            error = self.servers.start(self._profile_project(project, profile))
             if error:
                 QMessageBox.warning(self, "Server not started", error)
+            else:
+                self.store.mark_opened(project.id)
 
-    def _confirm_stop(self, project) -> bool:
-        return QMessageBox.question(self, "Stop development server", f"Stop the DevDock-launched server and its child processes for {project.path.name}?") == QMessageBox.Yes
+    def _confirm_stop(self, project, profile) -> bool:
+        return QMessageBox.question(self, "Stop development server", f"Stop {project.name or project.path.name} / {profile.name} and its child processes?") == QMessageBox.Yes
 
     def _stop_project(self) -> None:
         project = self._selected_project()
-        if project and project.id in self.servers.processes and self._confirm_stop(project):
-            self.servers.stop(project.id)
+        profile = self._selected_profile(project) if project else None
+        if profile and profile.id in self.servers.processes and self._confirm_stop(project, profile):
+            self.servers.stop(profile.id)
 
     def _restart_project(self) -> None:
         project = self._selected_project()
-        if project and project.id in self.servers.processes and self._confirm_stop(project):
-            self.servers.stop(project.id, project)
-        elif project and project.id not in self.servers.processes:
+        profile = self._selected_profile(project) if project else None
+        if profile and profile.id in self.servers.processes and self._confirm_stop(project, profile):
+            self.servers.stop(profile.id, self._profile_project(project, profile))
+        elif profile and profile.id not in self.servers.processes:
             self._start_project()
 
     def _open_editor(self) -> None:
@@ -308,10 +428,17 @@ class MainWindow(QMainWindow):
             started = bool(code) and QProcess.startDetached(code, [str(project.path)])[0]
         if not started:
             QMessageBox.warning(self, "VS Code unavailable", "Could not start VS Code. Ensure its 'code' command is on PATH.")
+        else:
+            self.store.mark_opened(project.id)
 
     def _open_browser(self) -> None:
         project = self._selected_project()
-        if not project or not project.port:
+        profile = self._selected_profile(project) if project else None
+        if not profile:
+            return
+        project = self._profile_project(project, profile)
+        if not project.port:
+            QMessageBox.information(self, "Port unknown", "Configure the profile's local port first.")
             return
         listeners = list_listeners()
         owned = any(item.port == project.port and item.protocol == "TCP" and self.servers.owns_pid(project.id, item.pid) for item in listeners)
@@ -343,6 +470,7 @@ class MainWindow(QMainWindow):
         except ValueError as error:
             QMessageBox.warning(self, "Project not added", str(error))
             return
+        self._refresh_projects()
         self.refresh()
 
     def _remove_project(self) -> None:
@@ -353,10 +481,14 @@ class MainWindow(QMainWindow):
         item = self.project_table.item(row, 0)
         if item is None:
             return
-        if int(item.data(Qt.UserRole)) in self.servers.processes:
+        if any(profile.id in self.servers.processes for profile in self.store.profiles(int(item.data(Qt.UserRole)))):
             QMessageBox.warning(self, "Server running", "Stop the server before removing this project.")
             return
+        if any(run.project_id == int(item.data(Qt.UserRole)) for run_id, run in self.tasks.runs.items() if run_id in self.tasks.processes):
+            QMessageBox.warning(self, "Task running", "Stop the project's running tasks before removing it.")
+            return
         self.store.remove(int(item.data(Qt.UserRole)))
+        self._refresh_projects()
         self.refresh()
 
     @staticmethod
@@ -368,14 +500,38 @@ class MainWindow(QMainWindow):
         return (git_status.branch or "—", str(git_status.changed_files))
 
     def _refresh_projects(self) -> None:
+        if not hasattr(self, "project_table"):
+            return
         selected = self.project_table.item(self.project_table.currentRow(), 0) if self.project_table.currentRow() >= 0 else None
         selected_id = selected.data(Qt.UserRole) if selected else None
         projects = self.store.list()
+        current_group = self.group_filter.currentData()
+        self.group_filter.blockSignals(True)
+        self.group_filter.clear()
+        self.group_filter.addItem("All groups", None)
+        for group in sorted({p.group for p in projects if p.group}, key=str.casefold):
+            self.group_filter.addItem(group, group)
+        group_index = self.group_filter.findData(current_group)
+        self.group_filter.setCurrentIndex(max(0, group_index))
+        self.group_filter.blockSignals(False)
+        group = self.group_filter.currentData()
+        query = self.project_search.text().strip().casefold()
+        projects = [p for p in projects if (not query or query in f"{p.name} {p.path} {p.group}".casefold())
+                    and (group is None or p.group == group)
+                    and (self.project_filter.currentIndex() != 1 or p.favorite)
+                    and (self.project_filter.currentIndex() != 2 or p.last_opened)]
+        if self.project_filter.currentIndex() == 2:
+            projects.sort(key=lambda p: p.last_opened or "", reverse=True)
+        else:
+            projects.sort(key=lambda p: (p.group.casefold(), (p.name or p.path.name).casefold()))
+        self.project_table.blockSignals(True)
         self.project_table.setRowCount(len(projects))
         for row, project in enumerate(projects):
             git_status = status_for(project.path)
             branch, changes = self._git_text(git_status)
-            values = (project.path.name or str(project.path), str(project.path), branch, changes, str(project.port or "—"), self.servers.state(project.id))
+            profiles = self.store.profiles(project.id)
+            states = ", ".join(f"{p.name}: {self.servers.state(p.id)}" for p in profiles)
+            values = (project.name or project.path.name or str(project.path), str(project.path), branch, changes, project.group or "—", "★" if project.favorite else "—", states or "No profiles")
             for column, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if column == 0:
@@ -385,6 +541,8 @@ class MainWindow(QMainWindow):
                 self.project_table.setItem(row, column, item)
             if project.id == selected_id:
                 self.project_table.selectRow(row)
+        self.project_table.blockSignals(False)
+        self._project_selection_changed()
 
     def refresh(self) -> None:
         snapshot = read_resources()
@@ -400,7 +558,7 @@ class MainWindow(QMainWindow):
         self.port_table.setRowCount(len(listeners))
         projects = self.store.list()
         for row, listener in enumerate(listeners):
-            owner = next((project.path.name for project in projects if self.servers.owns_pid(project.id, listener.pid)), "—")
+            owner = next((f"{project.name or project.path.name} / {profile.name}" for project in projects for profile in self.store.profiles(project.id) if self.servers.owns_pid(profile.id, listener.pid)), "—")
             values = (str(listener.port), listener.protocol, listener.address, listener.process_name,
                       str(listener.pid) if listener.pid is not None else "—",
                       "Likely dev" if listener.likely_development else "System / other", owner)
@@ -411,9 +569,10 @@ class MainWindow(QMainWindow):
                 self.port_table.setItem(row, column, item)
 
     def closeEvent(self, event) -> None:
-        if self.servers.processes:
-            if QMessageBox.question(self, "Stop development servers", "Stop all DevDock-launched servers and close DevDock?") != QMessageBox.Yes:
+        if self.servers.processes or self.tasks.processes:
+            if QMessageBox.question(self, "Stop running processes", "Stop all DevDock-launched servers and tasks and close DevDock? Native terminal windows remain open.") != QMessageBox.Yes:
                 event.ignore()
                 return
+            self.tasks.shutdown()
             self.servers.shutdown()
         event.accept()
